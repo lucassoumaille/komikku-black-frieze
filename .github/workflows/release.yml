@@ -118,7 +118,7 @@ jobs:
           set -euo pipefail
           [ -n "$CLE_BASE64" ] && [ -n "$CLE_MOT_DE_PASSE" ] || {
             echo "::error::Secrets CLE_BASE64 et CLE_MOT_DE_PASSE manquants (voir README, étape 2)"; exit 1; }
-          outils=$(ls -d "$ANDROID_HOME"/build-tools/*/ | grep -v -- - | sort -V | tail -1)
+          outils="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | grep -E '^[0-9.]+$' | sort -V | tail -1)/"
           base64 -d <<< "$CLE_BASE64" > "$RUNNER_TEMP/cle.p12"
           mkdir pret
           for apk in brut/*.apk; do
