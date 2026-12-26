@@ -1,0 +1,5 @@
+*.p12
+*.jks
+komikku-noir.*.txt
+__pycache__/
+/komikku/

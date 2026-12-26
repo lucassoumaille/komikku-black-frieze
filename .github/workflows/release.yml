@@ -1,0 +1,155 @@
+name: Suivre Komikku
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  push:
+    branches: [main]
+    paths: ['ajouts/**', 'outils/integrer.py']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version officielle à reprendre (vide = la dernière)"
+        required: false
+
+concurrency:
+  group: release
+
+permissions:
+  contents: read
+
+env:
+  OFFICIEL: komikku-app/komikku
+
+jobs:
+  verifier:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      construire: ${{ steps.v.outputs.construire }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEMANDE: ${{ inputs.tag }}
+          CLE_PRESENTE: ${{ secrets.CLE_BASE64 != '' && secrets.CLE_MOT_DE_PASSE != '' }}
+        run: |
+          set -euo pipefail
+          tag="${DEMANDE:-$(gh api "repos/$OFFICIEL/releases/latest" --jq .tag_name)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag inattendu : $tag"; exit 1; }
+          # 4e nombre = révision de notre code : une amélioration du noircissement donne aussi une mise à jour
+          rev=$(git rev-list --count HEAD -- ajouts outils/integrer.py)
+          version="${tag#v}.$rev"
+          existants=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -qxF "v$version" <<< "$existants"; then ok=false; else ok=true; fi
+          if [ "$CLE_PRESENTE" != true ]; then
+            echo "::warning::Clé de signature absente : ajoute les deux secrets (README, étape 2), puis relance."; ok=false
+          fi
+          printf 'tag=%s\nversion=%s\nconstruire=%s\n' "$tag" "$version" "$ok" | tee -a "$GITHUB_OUTPUT"
+      - name: Garder la vérification automatique active
+        # GitHub coupe les tâches planifiées d'un dépôt sans activité depuis 60 jours
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable"
+
+  construire:
+    needs: verifier
+    if: needs.verifier.outputs.construire == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Sources officielles
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.OFFICIEL }}
+          ref: refs/tags/${{ needs.verifier.outputs.tag }}
+          path: komikku
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Greffer le fond noir
+        env:
+          VERSION: ${{ needs.verifier.outputs.version }}
+        run: python3 outils/integrer.py komikku --version "$VERSION" --depot "$GITHUB_REPOSITORY"
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          java-version-file: komikku/.github/.java-version
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - name: Tester
+        working-directory: komikku
+        run: ./gradlew :app:testReleaseUnitTest --tests 'noir.*' -Penable-updater
+      - name: Compiler
+        working-directory: komikku
+        run: ./gradlew :app:assembleRelease -Penable-updater
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk
+          path: komikku/app/build/outputs/apk/release/*.apk
+          retention-days: 3
+          if-no-files-found: error
+
+  # Séparé : le code de Komikku ne tourne jamais à côté de la clé de signature
+  publier:
+    needs: [verifier, construire]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verifier.outputs.tag }}
+      VERSION: ${{ needs.verifier.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apk
+          path: brut
+      - name: Signer
+        env:
+          CLE_BASE64: ${{ secrets.CLE_BASE64 }}
+          CLE_MOT_DE_PASSE: ${{ secrets.CLE_MOT_DE_PASSE }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLE_BASE64" ] && [ -n "$CLE_MOT_DE_PASSE" ] || {
+            echo "::error::Secrets CLE_BASE64 et CLE_MOT_DE_PASSE manquants (voir README, étape 2)"; exit 1; }
+          outils=$(ls -d "$ANDROID_HOME"/build-tools/*/ | grep -v -- - | sort -V | tail -1)
+          base64 -d <<< "$CLE_BASE64" > "$RUNNER_TEMP/cle.p12"
+          mkdir pret
+          for apk in brut/*.apk; do
+            abi=$(basename "$apk" | sed -E 's/^app-(.*)-release.*/\1/')
+            # Nom sans suffixe = universel : le vérificateur de mises à jour de Komikku s'y attend
+            [ "$abi" = universal ] && nom="Komikku-Noir-v$VERSION.apk" || nom="Komikku-Noir-$abi-v$VERSION.apk"
+            "${outils}zipalign" -P 16 -f 4 "$apk" aligne.apk
+            "${outils}apksigner" sign --ks "$RUNNER_TEMP/cle.p12" --ks-pass env:CLE_MOT_DE_PASSE --out "pret/$nom" aligne.apk
+            "${outils}apksigner" verify "pret/$nom"
+          done
+          rm "$RUNNER_TEMP/cle.p12"
+          rm -f pret/*.idsig; ls -l pret
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" pret/*.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Komikku Noir $VERSION" \
+            --notes "Komikku $TAG + fond noir des webtoons. Nouveautés officielles : https://github.com/$OFFICIEL/releases/tag/$TAG"
+
+  prevenir:
+    needs: [verifier, construire, publier]
+    if: failure()
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TITRE: "Échec de la construction ${{ needs.verifier.outputs.version }}"
+        run: |
+          deja=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --json title --jq '.[].title')
+          grep -qxF "$TITRE" <<< "$deja" || gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITRE" \
+            --body "Journal : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
